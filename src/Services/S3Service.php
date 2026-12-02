@@ -6,32 +6,42 @@ use AwsDashboard\Exception\AwsException;
 
 class S3Service
 {
+    use CallsAws;
+
+    /** Region used for account-level S3 calls (ListBuckets, GetBucketLocation). */
+    private const GLOBAL_REGION = 'us-east-1';
+
+    public function __construct(private AwsClientFactory $clients)
+    {
+    }
+
     /**
-     * List S3 buckets. The AWS CLI returns all buckets (S3 is global),
-     * but we filter by region via get-bucket-location if a region filter is provided.
+     * List S3 buckets, optionally only those in one region.
      *
      * @throws AwsException
      */
     public function getBuckets(string $profile, ?string $regionFilter = null): array
     {
-        $result = AwsCli::run('s3api', 'list-buckets', $profile, 'us-east-1');
-
-        if (!isset($result['Buckets'])) {
-            return [];
-        }
+        $client = $this->clients->s3($profile, self::GLOBAL_REGION);
+        $result = $this->call('s3', 'ListBuckets', fn() => $client->listBuckets());
 
         $buckets = [];
-        foreach ($result['Buckets'] as $bucket) {
+        foreach ($result['Buckets'] ?? [] as $bucket) {
             $name = $bucket['Name'];
 
-            try {
-                $bucketRegion = $this->getBucketRegion($profile, $name);
-            } catch (AwsException $e) {
-                // Skip buckets we cannot inspect (permissions, deleted, etc.)
-                if ($e->isAccessDenied() || $e->isNotFound()) {
-                    continue;
+            // Recent ListBuckets responses include BucketRegion; if it's missing,
+            // fall back to one GetBucketLocation call per bucket.
+            $bucketRegion = $bucket['BucketRegion'] ?? null;
+            if ($bucketRegion === null) {
+                try {
+                    $bucketRegion = $this->getBucketRegion($profile, $name);
+                } catch (AwsException $e) {
+                    // Skip buckets we cannot inspect (no permission, deleted meanwhile).
+                    if ($e->isAccessDenied() || $e->isNotFound()) {
+                        continue;
+                    }
+                    throw $e;
                 }
-                throw $e;
             }
 
             if ($regionFilter !== null && $bucketRegion !== $regionFilter) {
@@ -40,7 +50,7 @@ class S3Service
 
             $buckets[] = [
                 'Name'         => $name,
-                'CreationDate' => $bucket['CreationDate'] ?? '',
+                'CreationDate' => self::formatDate($bucket['CreationDate'] ?? null),
                 'Region'       => $bucketRegion,
             ];
         }
@@ -57,21 +67,24 @@ class S3Service
      */
     public function getBucketRegion(string $profile, string $bucketName): string
     {
-        if (!$this->isValidBucketName($bucketName)) {
-            throw new \InvalidArgumentException("Invalid bucket name: {$bucketName}");
-        }
+        $this->assertBucketName($bucketName);
+        $client = $this->clients->s3($profile, self::GLOBAL_REGION);
 
-        $result = AwsCli::run('s3api', 'get-bucket-location', $profile, 'us-east-1', [
-            '--bucket' => $bucketName,
-        ]);
+        $result = $this->call('s3', 'GetBucketLocation', fn() => $client->getBucketLocation([
+            'Bucket' => $bucketName,
+        ]));
 
-        // LocationConstraint is null for us-east-1
-        $location = $result['LocationConstraint'] ?? null;
-        return $location ?: 'us-east-1';
+        // An empty LocationConstraint means us-east-1; "EU" is the legacy name for eu-west-1.
+        $location = $result['LocationConstraint'] ?? '';
+        return match ($location) {
+            '', null => 'us-east-1',
+            'EU'     => 'eu-west-1',
+            default  => $location,
+        };
     }
 
     /**
-     * List objects in a bucket (optionally with prefix for folder drilling).
+     * List one page of a bucket "folder" (objects and sub-prefixes).
      *
      * @throws AwsException
      * @throws \InvalidArgumentException
@@ -83,86 +96,70 @@ class S3Service
         string $prefix = '',
         ?string $continuationToken = null
     ): array {
-        if (!$this->isValidBucketName($bucket)) {
-            throw new \InvalidArgumentException("Invalid bucket name: {$bucket}");
-        }
+        $this->assertBucketName($bucket);
+        $client = $this->clients->s3($profile, $region);
 
-        $extra = [
-            '--bucket'    => $bucket,
-            '--delimiter' => '/',
-            '--max-items' => '1000',
+        $params = [
+            'Bucket'    => $bucket,
+            'Delimiter' => '/',
+            'MaxKeys'   => 1000,
         ];
-
         if ($prefix !== '') {
-            $extra['--prefix'] = $prefix;
+            $params['Prefix'] = $prefix;
         }
-        if ($continuationToken !== null) {
-            $extra['--starting-token'] = $continuationToken;
+        if ($continuationToken !== null && $continuationToken !== '') {
+            $params['ContinuationToken'] = $continuationToken;
         }
 
-        $result = AwsCli::run('s3api', 'list-objects-v2', $profile, $region, $extra);
+        $result = $this->call('s3', 'ListObjectsV2', fn() => $client->listObjectsV2($params));
 
         $objects = [];
         $totalSize = 0;
-        $objectCount = 0;
-
-        if (isset($result['Contents'])) {
-            foreach ($result['Contents'] as $obj) {
-                $key = $obj['Key'];
-                // Skip the prefix itself (folder marker)
-                if ($key === $prefix) {
-                    continue;
-                }
-                $size = $obj['Size'] ?? 0;
-                $totalSize += $size;
-                $objectCount++;
-                $objects[] = [
-                    'Key'          => $key,
-                    'DisplayName'  => basename($key),
-                    'LastModified' => $obj['LastModified'] ?? '',
-                    'Size'         => $size,
-                    'StorageClass' => $obj['StorageClass'] ?? 'STANDARD',
-                    'ETag'         => $obj['ETag'] ?? '',
-                ];
+        foreach ($result['Contents'] ?? [] as $obj) {
+            $key = $obj['Key'];
+            if ($key === $prefix) {
+                continue; // the folder marker object itself
             }
+            $size = (int) ($obj['Size'] ?? 0);
+            $totalSize += $size;
+            $objects[] = [
+                'Key'          => $key,
+                'DisplayName'  => basename($key),
+                'LastModified' => self::formatDate($obj['LastModified'] ?? null),
+                'Size'         => $size,
+                'StorageClass' => $obj['StorageClass'] ?? 'STANDARD',
+                'ETag'         => $obj['ETag'] ?? '',
+            ];
         }
 
-        $prefixes = [];
-        if (isset($result['CommonPrefixes'])) {
-            foreach ($result['CommonPrefixes'] as $cp) {
-                $prefixes[] = $cp['Prefix'];
-            }
-        }
+        $prefixes = array_map(fn($cp) => $cp['Prefix'], $result['CommonPrefixes'] ?? []);
         sort($prefixes);
-
-        $nextToken = $result['NextToken'] ?? null;
 
         return [
             'objects'     => $objects,
             'prefixes'    => $prefixes,
-            'nextToken'   => $nextToken,
+            'nextToken'   => ($result['IsTruncated'] ?? false) ? ($result['NextContinuationToken'] ?? null) : null,
             'totalSize'   => $totalSize,
-            'objectCount' => $objectCount,
+            'objectCount' => count($objects),
         ];
     }
 
     /**
-     * Get detailed object metadata.
+     * Get object metadata, or null if the object does not exist.
      *
      * @throws AwsException
      * @throws \InvalidArgumentException
      */
     public function getObjectDetails(string $profile, string $region, string $bucket, string $key): ?array
     {
-        if (!$this->isValidBucketName($bucket)) {
-            throw new \InvalidArgumentException("Invalid bucket name: {$bucket}");
-        }
+        $this->assertBucketName($bucket);
+        $client = $this->clients->s3($profile, $region);
 
         try {
-            $result = AwsCli::run('s3api', 'head-object', $profile, $region, [
-                '--bucket' => $bucket,
-                '--key'    => $key,
-            ]);
+            $result = $this->call('s3', 'HeadObject', fn() => $client->headObject([
+                'Bucket' => $bucket,
+                'Key'    => $key,
+            ]));
         } catch (AwsException $e) {
             if ($e->isNotFound()) {
                 return null;
@@ -170,53 +167,48 @@ class S3Service
             throw $e;
         }
 
+        $expires = $result['ExpiresString'] ?? self::formatDate($result['Expires'] ?? null);
+
         return [
-            'ContentType'     => $result['ContentType'] ?? '-',
-            'ContentLength'   => $result['ContentLength'] ?? 0,
-            'LastModified'    => $result['LastModified'] ?? '-',
-            'ETag'            => $result['ETag'] ?? '-',
-            'StorageClass'    => $result['StorageClass'] ?? 'STANDARD',
+            'ContentType'          => $result['ContentType'] ?? '-',
+            'ContentLength'        => (int) ($result['ContentLength'] ?? 0),
+            'LastModified'         => self::formatDate($result['LastModified'] ?? null) ?: '-',
+            'ETag'                 => $result['ETag'] ?? '-',
+            'StorageClass'         => $result['StorageClass'] ?? 'STANDARD',
             'ServerSideEncryption' => $result['ServerSideEncryption'] ?? '-',
-            'VersionId'       => $result['VersionId'] ?? '-',
-            'CacheControl'    => $result['CacheControl'] ?? '-',
-            'ContentEncoding' => $result['ContentEncoding'] ?? '-',
-            'ContentLanguage' => $result['ContentLanguage'] ?? '-',
-            'Expires'         => $result['Expires'] ?? '-',
-            'Metadata'        => $result['Metadata'] ?? [],
+            'VersionId'            => $result['VersionId'] ?? '-',
+            'CacheControl'         => $result['CacheControl'] ?? '-',
+            'ContentEncoding'      => $result['ContentEncoding'] ?? '-',
+            'ContentLanguage'      => $result['ContentLanguage'] ?? '-',
+            'Expires'              => $expires ?: '-',
+            'Metadata'             => $result['Metadata'] ?? [],
         ];
     }
 
     /**
-     * Generate a pre-signed download URL for an object (valid 1 hour).
+     * Generate a pre-signed download URL valid for one hour. The URL forces a
+     * download (Content-Disposition: attachment) instead of opening inline.
      *
      * @throws AwsException
      * @throws \InvalidArgumentException
      */
     public function getDownloadUrl(string $profile, string $region, string $bucket, string $key): string
     {
-        if (!$this->isValidBucketName($bucket)) {
-            throw new \InvalidArgumentException("Invalid bucket name: {$bucket}");
-        }
+        $this->assertBucketName($bucket);
+        $client = $this->clients->s3($profile, $region);
 
-        $s3Uri = 's3://' . $bucket . '/' . $key;
-        $cmd = sprintf(
-            'aws s3 presign %s --profile %s --region %s --expires-in 3600',
-            escapeshellarg($s3Uri),
-            escapeshellarg($profile),
-            escapeshellarg($region)
-        );
-
-        $output = AwsCli::rawCommand($cmd);
-
-        if (!str_starts_with($output, 'http')) {
-            throw new AwsException('s3', 'presign', 'PresignError', 'Failed to generate pre-signed URL.', $output);
-        }
-
-        return $output;
+        return $this->call('s3', 'PresignGetObject', function () use ($client, $bucket, $key) {
+            $command = $client->getCommand('GetObject', [
+                'Bucket' => $bucket,
+                'Key'    => $key,
+                'ResponseContentDisposition' => "attachment; filename*=UTF-8''" . rawurlencode(basename($key)),
+            ]);
+            return (string) $client->createPresignedRequest($command, '+1 hour')->getUri();
+        });
     }
 
     /**
-     * Delete an object from S3.
+     * Delete an object.
      *
      * @return array{success: bool, message: string}
      */
@@ -226,55 +218,51 @@ class S3Service
             return ['success' => false, 'message' => 'Invalid bucket name.'];
         }
 
+        $client = $this->clients->s3($profile, $region);
+
         try {
-            AwsCli::run('s3api', 'delete-object', $profile, $region, [
-                '--bucket' => $bucket,
-                '--key'    => $key,
-            ]);
+            $result = $this->call('s3', 'DeleteObject', fn() => $client->deleteObject([
+                'Bucket' => $bucket,
+                'Key'    => $key,
+            ]));
         } catch (AwsException $e) {
             return ['success' => false, 'message' => $e->getUserMessage()];
         }
 
-        // Verify the delete worked
-        try {
-            $check = $this->getObjectDetails($profile, $region, $bucket, $key);
-            if ($check !== null) {
-                return ['success' => false, 'message' => 'Object still exists after delete. Check bucket versioning.'];
-            }
-        } catch (AwsException) {
-            // head-object failing means the object is gone — success
+        // On a versioned bucket, DeleteObject adds a delete marker; older
+        // versions are kept and can still be restored.
+        if ($result['DeleteMarker'] ?? false) {
+            return [
+                'success' => true,
+                'message' => "Object '{$key}' deleted. The bucket is versioned, so previous versions are retained.",
+            ];
         }
 
         return ['success' => true, 'message' => "Object '{$key}' deleted successfully."];
     }
 
     /**
-     * Get bucket-level space usage summary.
+     * Total size and object count for a whole bucket (walks every page).
      *
      * @throws AwsException
      * @throws \InvalidArgumentException
      */
     public function getBucketSizeSummary(string $profile, string $region, string $bucket): array
     {
-        if (!$this->isValidBucketName($bucket)) {
-            throw new \InvalidArgumentException("Invalid bucket name: {$bucket}");
-        }
+        $this->assertBucketName($bucket);
+        $client = $this->clients->s3($profile, $region);
 
-        $extra = [
-            '--bucket' => $bucket,
-            '--query'  => '[sum(Contents[].Size), length(Contents[])]',
-        ];
-
-        $result = AwsCli::run('s3api', 'list-objects-v2', $profile, $region, $extra);
-
-        if (is_array($result) && count($result) === 2) {
-            return [
-                'totalSize'   => $result[0] ?? 0,
-                'objectCount' => $result[1] ?? 0,
-            ];
-        }
-
-        return ['totalSize' => 0, 'objectCount' => 0];
+        return $this->call('s3', 'ListObjectsV2', function () use ($client, $bucket) {
+            $totalSize = 0;
+            $objectCount = 0;
+            foreach ($client->getPaginator('ListObjectsV2', ['Bucket' => $bucket]) as $page) {
+                foreach ($page['Contents'] ?? [] as $obj) {
+                    $totalSize += (int) ($obj['Size'] ?? 0);
+                    $objectCount++;
+                }
+            }
+            return ['totalSize' => $totalSize, 'objectCount' => $objectCount];
+        });
     }
 
     /**
@@ -282,17 +270,23 @@ class S3Service
      */
     public static function formatSize(int $bytes): string
     {
-        if ($bytes === 0) {
+        if ($bytes <= 0) {
             return '0 B';
         }
         $units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
-        $i = (int) floor(log($bytes, 1024));
-        $i = min($i, count($units) - 1);
+        $i = min((int) floor(log($bytes, 1024)), count($units) - 1);
         return round($bytes / (1024 ** $i), 2) . ' ' . $units[$i];
     }
 
     private function isValidBucketName(string $name): bool
     {
         return (bool) preg_match('/^[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]$/', $name);
+    }
+
+    private function assertBucketName(string $name): void
+    {
+        if (!$this->isValidBucketName($name)) {
+            throw new \InvalidArgumentException("Invalid bucket name: {$name}");
+        }
     }
 }

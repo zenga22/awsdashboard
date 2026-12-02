@@ -26,9 +26,18 @@ A PHP dashboard for managing AWS resources across multiple profiles and regions.
 
 ## Requirements
 
-- PHP 8.1+
-- AWS CLI v2 installed and configured with named profiles
-- Composer (for autoloading)
+- PHP 8.1+ with the `curl`, `json`, `mbstring` and `simplexml` extensions
+- Composer (installs the [AWS SDK for PHP](https://github.com/aws/aws-sdk-php))
+- AWS named profiles in `/var/www/.aws/credentials` and `/var/www/.aws/config`
+  (set in `public/index.php` via `AWS_SHARED_CREDENTIALS_FILE` / `AWS_CONFIG_FILE`)
+
+The AWS CLI is no longer required.
+
+### IAM permissions used
+
+`ec2:DescribeInstances`, `ec2:RebootInstances`, `ec2:DescribeReservedInstances`,
+`s3:ListAllMyBuckets`, `s3:GetBucketLocation`, `s3:ListBucket`, `s3:GetObject`,
+`s3:DeleteObject`.
 
 ## Setup
 
@@ -73,7 +82,8 @@ public/           Entry point, static assets
   js/dashboard.js Client-side interactions
 src/
   Config/         Profile and region configuration
-  Services/       AWS CLI wrapper, EC2 and S3 service classes
+  Exception/      AwsException (wraps SDK errors with user-friendly messages)
+  Services/       SDK client factory, EC2 and S3 service classes
 templates/
   layouts/        Base HTML layout
   dashboard/      Dashboard overview template

@@ -9,17 +9,28 @@
 
 declare(strict_types=1);
 
-require_once __DIR__ . '/../vendor/autoload.php';
+$autoload = __DIR__ . '/../vendor/autoload.php';
+if (!is_file($autoload)) {
+    http_response_code(500);
+    exit('Dependencies are not installed. Run "composer install" in the project root.');
+}
+require_once $autoload;
+
+if (!class_exists(\Aws\Sdk::class)) {
+    http_response_code(500);
+    exit('The AWS SDK for PHP is not installed. Run "composer install" in the project root.');
+}
 
 // ---------------------------------------------------------------------------
-// AWS CLI configuration – point to the shared AWS config/credentials directory
-// so the AWS CLI can locate profiles when running under the web server user.
+// AWS configuration – point the SDK at the shared AWS config/credentials files
+// so it can find profiles when running as the web server user.
 // ---------------------------------------------------------------------------
 putenv('AWS_CONFIG_FILE=/var/www/.aws/config');
 putenv('AWS_SHARED_CREDENTIALS_FILE=/var/www/.aws/credentials');
 
 use AwsDashboard\Config\ProfileManager;
 use AwsDashboard\Exception\AwsException;
+use AwsDashboard\Services\AwsClientFactory;
 use AwsDashboard\Services\Ec2Service;
 use AwsDashboard\Services\S3Service;
 
@@ -67,8 +78,9 @@ if (!in_array($currentRegion, $regions, true)) {
 // ---------------------------------------------------------------------------
 // Services
 // ---------------------------------------------------------------------------
-$ec2 = new Ec2Service();
-$s3  = new S3Service();
+$awsClients = new AwsClientFactory(['http' => ['connect_timeout' => 5, 'timeout' => 30]]);
+$ec2 = new Ec2Service($awsClients);
+$s3  = new S3Service($awsClients);
 
 // ---------------------------------------------------------------------------
 // Flash messages
@@ -179,7 +191,7 @@ switch ($page) {
         ];
 
         $instances = $ec2->getInstances($currentProfile, $currentRegion);
-        $summary   = $ec2->getInstanceSummary($currentProfile, $currentRegion);
+        $summary   = $ec2->summarize($instances);
 
         $content = function () use (
             $instances, $summary, $currentProfile, $currentRegion, $regions, $allRegions, $csrfToken
@@ -336,10 +348,10 @@ switch ($page) {
         echo '<summary style="cursor:pointer;color:#687078;">Technical Details</summary>';
         echo '<pre style="margin-top:8px;padding:12px;background:#f8f8f8;border-radius:4px;font-size:12px;overflow-x:auto;">';
         echo 'Service:  ' . htmlspecialchars($e->getAwsService()) . "\n";
-        echo 'Command:  ' . htmlspecialchars($e->getAwsCommand()) . "\n";
-        echo 'Code:     ' . htmlspecialchars($e->getErrorCode()) . "\n";
+        echo 'Operation: ' . htmlspecialchars($e->getAwsCommand()) . "\n";
+        echo 'Code:      ' . htmlspecialchars($e->getErrorCode()) . "\n";
         if ($e->getRawOutput()) {
-            echo "\nCLI Output:\n" . htmlspecialchars($e->getRawOutput());
+            echo "\nSDK message:\n" . htmlspecialchars($e->getRawOutput());
         }
         echo '</pre></details>';
         echo '<a href="' . BASE_PATH . '?page=dashboard" class="btn btn-primary" style="margin-top:16px;">Go to Dashboard</a>';

@@ -6,71 +6,52 @@ use AwsDashboard\Exception\AwsException;
 
 class Ec2Service
 {
+    use CallsAws;
+
+    public function __construct(private AwsClientFactory $clients)
+    {
+    }
+
     /**
-     * List all EC2 instances in a given profile/region.
+     * List all EC2 instances in a profile/region (all pages).
      *
      * @throws AwsException
      */
     public function getInstances(string $profile, string $region): array
     {
-        $result = AwsCli::run('ec2', 'describe-instances', $profile, $region);
+        $client = $this->clients->ec2($profile, $region);
 
-        if (!isset($result['Reservations'])) {
-            return [];
-        }
-
-        $instances = [];
-        foreach ($result['Reservations'] as $reservation) {
-            foreach ($reservation['Instances'] as $instance) {
-                $name = '';
-                if (isset($instance['Tags'])) {
-                    foreach ($instance['Tags'] as $tag) {
-                        if ($tag['Key'] === 'Name') {
-                            $name = $tag['Value'];
-                            break;
-                        }
+        $instances = $this->call('ec2', 'DescribeInstances', function () use ($client) {
+            $out = [];
+            foreach ($client->getPaginator('DescribeInstances') as $page) {
+                foreach ($page['Reservations'] ?? [] as $reservation) {
+                    foreach ($reservation['Instances'] ?? [] as $instance) {
+                        $out[] = $this->mapInstance($instance);
                     }
                 }
-
-                $instances[] = [
-                    'InstanceId'       => $instance['InstanceId'] ?? '',
-                    'Name'             => $name,
-                    'InstanceType'     => $instance['InstanceType'] ?? '',
-                    'State'            => $instance['State']['Name'] ?? 'unknown',
-                    'PublicIpAddress'  => $instance['PublicIpAddress'] ?? '-',
-                    'PrivateIpAddress' => $instance['PrivateIpAddress'] ?? '-',
-                    'LaunchTime'       => $instance['LaunchTime'] ?? '',
-                    'Platform'         => $instance['Platform'] ?? 'linux',
-                    'VpcId'            => $instance['VpcId'] ?? '-',
-                    'SubnetId'         => $instance['SubnetId'] ?? '-',
-                    'KeyName'          => $instance['KeyName'] ?? '-',
-                    'AmiId'            => $instance['ImageId'] ?? '-',
-                    'Monitoring'       => $instance['Monitoring']['State'] ?? '-',
-                    'Architecture'     => $instance['Architecture'] ?? '-',
-                ];
             }
-        }
+            return $out;
+        });
 
         usort($instances, fn($a, $b) => strcasecmp($a['Name'], $b['Name']));
         return $instances;
     }
 
     /**
-     * Get detail for a single EC2 instance.
+     * Get detail for a single EC2 instance, or null if it does not exist.
      *
      * @throws AwsException
-     * @throws \InvalidArgumentException if instance ID format is invalid
+     * @throws \InvalidArgumentException if the instance ID format is invalid
      */
     public function getInstance(string $profile, string $region, string $instanceId): ?array
     {
-        if (!preg_match('/^i-[0-9a-f]+$/', $instanceId)) {
-            throw new \InvalidArgumentException("Invalid instance ID format: {$instanceId}");
-        }
+        $this->assertInstanceId($instanceId);
+        $client = $this->clients->ec2($profile, $region);
 
         try {
-            $result = AwsCli::run('ec2', 'describe-instances', $profile, $region, [
-                '--instance-ids' => $instanceId,
-            ]);
+            $result = $this->call('ec2', 'DescribeInstances', fn() => $client->describeInstances([
+                'InstanceIds' => [$instanceId],
+            ]));
         } catch (AwsException $e) {
             if ($e->isNotFound()) {
                 return null;
@@ -78,53 +59,8 @@ class Ec2Service
             throw $e;
         }
 
-        if (empty($result['Reservations'][0]['Instances'][0])) {
-            return null;
-        }
-
-        $instance = $result['Reservations'][0]['Instances'][0];
-        $name = '';
-        $tags = [];
-        if (isset($instance['Tags'])) {
-            foreach ($instance['Tags'] as $tag) {
-                $tags[$tag['Key']] = $tag['Value'];
-                if ($tag['Key'] === 'Name') {
-                    $name = $tag['Value'];
-                }
-            }
-        }
-
-        $securityGroups = [];
-        if (isset($instance['SecurityGroups'])) {
-            foreach ($instance['SecurityGroups'] as $sg) {
-                $securityGroups[] = $sg['GroupName'] . ' (' . $sg['GroupId'] . ')';
-            }
-        }
-
-        return [
-            'InstanceId'        => $instance['InstanceId'] ?? '',
-            'Name'              => $name,
-            'InstanceType'      => $instance['InstanceType'] ?? '',
-            'State'             => $instance['State']['Name'] ?? 'unknown',
-            'PublicIpAddress'   => $instance['PublicIpAddress'] ?? '-',
-            'PrivateIpAddress'  => $instance['PrivateIpAddress'] ?? '-',
-            'PublicDnsName'     => $instance['PublicDnsName'] ?? '-',
-            'PrivateDnsName'    => $instance['PrivateDnsName'] ?? '-',
-            'LaunchTime'        => $instance['LaunchTime'] ?? '',
-            'Platform'          => $instance['Platform'] ?? 'linux',
-            'VpcId'             => $instance['VpcId'] ?? '-',
-            'SubnetId'          => $instance['SubnetId'] ?? '-',
-            'KeyName'           => $instance['KeyName'] ?? '-',
-            'AmiId'             => $instance['ImageId'] ?? '-',
-            'Architecture'      => $instance['Architecture'] ?? '-',
-            'Monitoring'        => $instance['Monitoring']['State'] ?? '-',
-            'RootDeviceType'    => $instance['RootDeviceType'] ?? '-',
-            'RootDeviceName'    => $instance['RootDeviceName'] ?? '-',
-            'SecurityGroups'    => $securityGroups,
-            'Tags'              => $tags,
-            'EbsOptimized'      => ($instance['EbsOptimized'] ?? false) ? 'Yes' : 'No',
-            'Hypervisor'        => $instance['Hypervisor'] ?? '-',
-        ];
+        $instance = $result['Reservations'][0]['Instances'][0] ?? null;
+        return $instance ? $this->mapInstance($instance) : null;
     }
 
     /**
@@ -134,14 +70,16 @@ class Ec2Service
      */
     public function rebootInstance(string $profile, string $region, string $instanceId): array
     {
-        if (!preg_match('/^i-[0-9a-f]+$/', $instanceId)) {
+        if (!$this->isValidInstanceId($instanceId)) {
             return ['success' => false, 'message' => 'Invalid instance ID format.'];
         }
 
+        $client = $this->clients->ec2($profile, $region);
+
         try {
-            AwsCli::run('ec2', 'reboot-instances', $profile, $region, [
-                '--instance-ids' => $instanceId,
-            ]);
+            $this->call('ec2', 'RebootInstances', fn() => $client->rebootInstances([
+                'InstanceIds' => [$instanceId],
+            ]));
             return ['success' => true, 'message' => "Reboot initiated for {$instanceId}."];
         } catch (AwsException $e) {
             return ['success' => false, 'message' => $e->getUserMessage()];
@@ -155,14 +93,11 @@ class Ec2Service
      */
     public function getReservedInstances(string $profile, string $region): array
     {
-        $result = AwsCli::run('ec2', 'describe-reserved-instances', $profile, $region);
-
-        if (!isset($result['ReservedInstances'])) {
-            return [];
-        }
+        $client = $this->clients->ec2($profile, $region);
+        $result = $this->call('ec2', 'DescribeReservedInstances', fn() => $client->describeReservedInstances());
 
         $reserved = [];
-        foreach ($result['ReservedInstances'] as $ri) {
+        foreach ($result['ReservedInstances'] ?? [] as $ri) {
             $reserved[] = [
                 'ReservedInstancesId' => $ri['ReservedInstancesId'] ?? '',
                 'InstanceType'        => $ri['InstanceType'] ?? '',
@@ -171,8 +106,8 @@ class Ec2Service
                 'OfferingType'        => $ri['OfferingType'] ?? '',
                 'OfferingClass'       => $ri['OfferingClass'] ?? '',
                 'ProductDescription'  => $ri['ProductDescription'] ?? '',
-                'Start'               => $ri['Start'] ?? '',
-                'End'                 => $ri['End'] ?? '',
+                'Start'               => self::formatDate($ri['Start'] ?? null),
+                'End'                 => self::formatDate($ri['End'] ?? null),
                 'Duration'            => $ri['Duration'] ?? 0,
                 'FixedPrice'          => $ri['FixedPrice'] ?? 0,
                 'UsagePrice'          => $ri['UsagePrice'] ?? 0,
@@ -187,19 +122,26 @@ class Ec2Service
     }
 
     /**
-     * Get a summary count of instances by state.
+     * Count instances by state (fetches the instance list).
      *
      * @throws AwsException
      */
     public function getInstanceSummary(string $profile, string $region): array
     {
-        $instances = $this->getInstances($profile, $region);
+        return $this->summarize($this->getInstances($profile, $region));
+    }
+
+    /**
+     * Count an already-fetched instance list by state, without another API call.
+     */
+    public function summarize(array $instances): array
+    {
         $summary = ['total' => 0, 'running' => 0, 'stopped' => 0, 'terminated' => 0, 'other' => 0];
 
         foreach ($instances as $inst) {
             $summary['total']++;
             $state = $inst['State'];
-            if (isset($summary[$state])) {
+            if (in_array($state, ['running', 'stopped', 'terminated'], true)) {
                 $summary[$state]++;
             } else {
                 $summary['other']++;
@@ -207,5 +149,59 @@ class Ec2Service
         }
 
         return $summary;
+    }
+
+    private function mapInstance(array $instance): array
+    {
+        $name = '';
+        $tags = [];
+        foreach ($instance['Tags'] ?? [] as $tag) {
+            $tags[$tag['Key']] = $tag['Value'];
+            if ($tag['Key'] === 'Name') {
+                $name = $tag['Value'];
+            }
+        }
+
+        $securityGroups = [];
+        foreach ($instance['SecurityGroups'] ?? [] as $sg) {
+            $securityGroups[] = $sg['GroupName'] . ' (' . $sg['GroupId'] . ')';
+        }
+
+        return [
+            'InstanceId'       => $instance['InstanceId'] ?? '',
+            'Name'             => $name,
+            'InstanceType'     => $instance['InstanceType'] ?? '',
+            'State'            => $instance['State']['Name'] ?? 'unknown',
+            'PublicIpAddress'  => $instance['PublicIpAddress'] ?? '-',
+            'PrivateIpAddress' => $instance['PrivateIpAddress'] ?? '-',
+            'PublicDnsName'    => ($instance['PublicDnsName'] ?? '') ?: '-',
+            'PrivateDnsName'   => ($instance['PrivateDnsName'] ?? '') ?: '-',
+            'LaunchTime'       => self::formatDate($instance['LaunchTime'] ?? null),
+            'Platform'         => $instance['Platform'] ?? 'linux',
+            'VpcId'            => $instance['VpcId'] ?? '-',
+            'SubnetId'         => $instance['SubnetId'] ?? '-',
+            'KeyName'          => $instance['KeyName'] ?? '-',
+            'AmiId'            => $instance['ImageId'] ?? '-',
+            'Architecture'     => $instance['Architecture'] ?? '-',
+            'Monitoring'       => $instance['Monitoring']['State'] ?? '-',
+            'RootDeviceType'   => $instance['RootDeviceType'] ?? '-',
+            'RootDeviceName'   => $instance['RootDeviceName'] ?? '-',
+            'SecurityGroups'   => $securityGroups,
+            'Tags'             => $tags,
+            'EbsOptimized'     => ($instance['EbsOptimized'] ?? false) ? 'Yes' : 'No',
+            'Hypervisor'       => $instance['Hypervisor'] ?? '-',
+        ];
+    }
+
+    private function isValidInstanceId(string $instanceId): bool
+    {
+        return (bool) preg_match('/^i-[0-9a-f]+$/', $instanceId);
+    }
+
+    private function assertInstanceId(string $instanceId): void
+    {
+        if (!$this->isValidInstanceId($instanceId)) {
+            throw new \InvalidArgumentException("Invalid instance ID format: {$instanceId}");
+        }
     }
 }

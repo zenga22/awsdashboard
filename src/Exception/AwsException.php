@@ -39,11 +39,27 @@ class AwsException extends \RuntimeException
         string $command,
         SdkException $e
     ): self {
-        $errorCode = $e->getAwsErrorCode() ?? 'UnknownError';
-        $message   = $e->getAwsErrorMessage() ?? $e->getMessage();
-        $rawOutput = $e->getMessage();
+        $errorCode = $e->getAwsErrorCode();
+        if (!$errorCode) {
+            // No error code in the body: a network failure, or a bodiless
+            // response such as HeadObject's 404/403. Fall back to what we know.
+            if ($e->isConnectionError()) {
+                $errorCode = 'NetworkingException';
+            } elseif ($e->getStatusCode()) {
+                $errorCode = (string) $e->getStatusCode();
+            } else {
+                $errorCode = 'UnknownError';
+            }
+        }
 
-        return new self($service, $command, $errorCode, $message, $rawOutput, $e);
+        $message = $e->getAwsErrorMessage() ?: $e->getMessage();
+
+        $details = $e->getMessage();
+        if ($e->getAwsRequestId()) {
+            $details .= "\nRequest ID: " . $e->getAwsRequestId();
+        }
+
+        return new self($service, $command, $errorCode, $message, $details, $e);
     }
 
     public function getAwsService(): string
@@ -68,22 +84,22 @@ class AwsException extends \RuntimeException
 
     public function isAccessDenied(): bool
     {
-        return in_array($this->errorCode, ['AccessDenied', 'AccessDeniedException', 'UnauthorizedAccess'], true);
+        return in_array($this->errorCode, ['AccessDenied', 'AccessDeniedException', 'UnauthorizedAccess', 'UnauthorizedOperation', 'Forbidden', '403'], true);
     }
 
     public function isNotFound(): bool
     {
-        return in_array($this->errorCode, ['404', 'NoSuchBucket', 'NoSuchKey', 'InvalidInstanceID.NotFound', 'NotFound'], true);
+        return in_array($this->errorCode, ['404', 'NoSuchBucket', 'NoSuchKey', 'NotFound', 'InvalidInstanceID.NotFound', 'InvalidInstanceID.Malformed'], true);
     }
 
     public function isCredentialError(): bool
     {
-        return in_array($this->errorCode, ['NoCredentialsError', 'ExpiredTokenException', 'ProfileNotFound', 'CredentialsException'], true);
+        return in_array($this->errorCode, ['CredentialsException', 'ExpiredToken', 'ExpiredTokenException', 'InvalidAccessKeyId', 'SignatureDoesNotMatch', 'AuthFailure', 'InvalidClientTokenId'], true);
     }
 
     public function isConnectionError(): bool
     {
-        return in_array($this->errorCode, ['EndpointConnectionError', 'NetworkingException'], true);
+        return $this->errorCode === 'NetworkingException';
     }
 
     /**
