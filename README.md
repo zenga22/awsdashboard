@@ -36,8 +36,8 @@ The AWS CLI is no longer required.
 ### IAM permissions used
 
 `ec2:DescribeInstances`, `ec2:RebootInstances`, `ec2:DescribeReservedInstances`,
-`s3:ListAllMyBuckets`, `s3:GetBucketLocation`, `s3:ListBucket`, `s3:GetObject`,
-`s3:DeleteObject`.
+`s3:ListAllMyBuckets`, `s3:ListBucket`, `s3:GetObject`, `s3:DeleteObject`.
+(Bucket regions are found with an unsigned `HeadBucket`, which needs no permission.)
 
 ## Setup
 

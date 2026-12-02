@@ -8,7 +8,7 @@ class S3Service
 {
     use CallsAws;
 
-    /** Region used for account-level S3 calls (ListBuckets, GetBucketLocation). */
+    /** Region used for account-level S3 calls (ListBuckets, bucket region lookup). */
     private const GLOBAL_REGION = 'us-east-1';
 
     public function __construct(private AwsClientFactory $clients)
@@ -29,18 +29,22 @@ class S3Service
         foreach ($result['Buckets'] ?? [] as $bucket) {
             $name = $bucket['Name'];
 
-            // Recent ListBuckets responses include BucketRegion; if it's missing,
-            // fall back to one GetBucketLocation call per bucket.
+            // ListBuckets may report BucketRegion; if not, look it up per bucket.
             $bucketRegion = $bucket['BucketRegion'] ?? null;
             if ($bucketRegion === null) {
                 try {
                     $bucketRegion = $this->getBucketRegion($profile, $name);
                 } catch (AwsException $e) {
-                    // Skip buckets we cannot inspect (no permission, deleted meanwhile).
-                    if ($e->isAccessDenied() || $e->isNotFound()) {
+                    // Credential/network problems affect every bucket: report them.
+                    if ($e->isCredentialError() || $e->isConnectionError()) {
+                        throw $e;
+                    }
+                    // Bucket deleted since it was listed: leave it out.
+                    if ($e->isNotFound()) {
                         continue;
                     }
-                    throw $e;
+                    // Anything else: still list the bucket rather than fail the page.
+                    $bucketRegion = 'unknown';
                 }
             }
 
@@ -62,6 +66,11 @@ class S3Service
     /**
      * Determine a bucket's region.
      *
+     * Uses the SDK's determineBucketRegion(), which sends an unsigned HeadBucket
+     * and reads the region S3 reports (x-amz-bucket-region header, or the error
+     * body). Unlike GetBucketLocation, this works no matter which region the
+     * client is configured for, so buckets in us-east-2 etc. resolve correctly.
+     *
      * @throws AwsException
      * @throws \InvalidArgumentException
      */
@@ -70,17 +79,14 @@ class S3Service
         $this->assertBucketName($bucketName);
         $client = $this->clients->s3($profile, self::GLOBAL_REGION);
 
-        $result = $this->call('s3', 'GetBucketLocation', fn() => $client->getBucketLocation([
-            'Bucket' => $bucketName,
-        ]));
+        $region = $this->call('s3', 'HeadBucket', fn() => $client->determineBucketRegion($bucketName));
 
-        // An empty LocationConstraint means us-east-1; "EU" is the legacy name for eu-west-1.
-        $location = $result['LocationConstraint'] ?? '';
-        return match ($location) {
-            '', null => 'us-east-1',
-            'EU'     => 'eu-west-1',
-            default  => $location,
-        };
+        if (!is_string($region) || $region === '') {
+            // S3 only omits the region when the bucket does not exist.
+            throw new AwsException('s3', 'HeadBucket', 'NoSuchBucket', "Could not determine the region of bucket '{$bucketName}'.");
+        }
+
+        return $region;
     }
 
     /**
