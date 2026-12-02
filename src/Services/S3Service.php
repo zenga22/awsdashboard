@@ -84,6 +84,25 @@ class S3Service
     }
 
     /**
+     * Region to use for a bucket's object operations.
+     *
+     * This is independent of the profile's configured regions, since a bucket
+     * can live in any region. A well-formed region from the link (the bucket
+     * list already knows each bucket's region) is used as-is; otherwise the
+     * bucket's region is looked up.
+     *
+     * @throws AwsException
+     * @throws \InvalidArgumentException
+     */
+    public function resolveBucketRegion(string $profile, string $bucket, ?string $regionHint): string
+    {
+        if ($regionHint !== null && preg_match('/^[a-z]{2,4}(-[a-z]+)+-\d{1,2}$/', $regionHint)) {
+            return $regionHint;
+        }
+        return $this->getBucketRegion($profile, $bucket);
+    }
+
+    /**
      * List one page of a bucket "folder" (objects and sub-prefixes).
      *
      * @throws AwsException

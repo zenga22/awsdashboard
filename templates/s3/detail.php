@@ -2,7 +2,7 @@
 /**
  * S3 Object detail page.
  *
- * Variables: $bucket, $key, $objectDetails, $downloadUrl, $currentProfile, $currentRegion
+ * Variables: $bucket, $key, $objectDetails, $downloadUrl, $currentProfile, $bucketRegion
  */
 
 use AwsDashboard\Services\S3Service;
@@ -11,7 +11,7 @@ use AwsDashboard\Services\S3Service;
 
 <!-- Path breadcrumb -->
 <div class="path-breadcrumb">
-    <a href="<?= $basePath ?>?page=s3-objects&profile=<?= urlencode($currentProfile) ?>&region=<?= urlencode($currentRegion) ?>&bucket=<?= urlencode($bucket) ?>">
+    <a href="<?= $basePath ?>?page=s3-objects&profile=<?= urlencode($currentProfile) ?>&region=<?= urlencode($bucketRegion) ?>&bucket=<?= urlencode($bucket) ?>">
         <?= htmlspecialchars($bucket) ?>
     </a>
     <?php
@@ -22,7 +22,7 @@ use AwsDashboard\Services\S3Service;
         $accumulated .= $part . '/';
         echo '<span class="sep">/</span>';
         echo '<a href="' . $basePath . '?page=s3-objects&profile=' . urlencode($currentProfile) .
-             '&region=' . urlencode($currentRegion) .
+             '&region=' . urlencode($bucketRegion) .
              '&bucket=' . urlencode($bucket) .
              '&prefix=' . urlencode($accumulated) . '">' .
              htmlspecialchars($part) . '</a>';
@@ -43,7 +43,7 @@ use AwsDashboard\Services\S3Service;
     <form method="post" id="delete-object-form" style="display: inline;">
         <input type="hidden" name="action" value="delete_object">
         <input type="hidden" name="profile" value="<?= htmlspecialchars($currentProfile) ?>">
-        <input type="hidden" name="region" value="<?= htmlspecialchars($currentRegion) ?>">
+        <input type="hidden" name="region" value="<?= htmlspecialchars($bucketRegion) ?>">
         <input type="hidden" name="bucket" value="<?= htmlspecialchars($bucket) ?>">
         <input type="hidden" name="key" value="<?= htmlspecialchars($key) ?>">
         <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken ?? '') ?>">
@@ -53,7 +53,7 @@ use AwsDashboard\Services\S3Service;
         </button>
     </form>
 
-    <a href="<?= $basePath ?>?page=s3-objects&profile=<?= urlencode($currentProfile) ?>&region=<?= urlencode($currentRegion) ?>&bucket=<?= urlencode($bucket) ?>&prefix=<?= urlencode($accumulated ?? '') ?>"
+    <a href="<?= $basePath ?>?page=s3-objects&profile=<?= urlencode($currentProfile) ?>&region=<?= urlencode($bucketRegion) ?>&bucket=<?= urlencode($bucket) ?>&prefix=<?= urlencode($accumulated ?? '') ?>"
        class="btn btn-outline">&#8592; Back to Folder</a>
 </div>
 
@@ -68,7 +68,7 @@ use AwsDashboard\Services\S3Service;
         <ul class="detail-list">
             <li><span class="dl-label">Key</span>             <span class="dl-value"><code><?= htmlspecialchars($key) ?></code></span></li>
             <li><span class="dl-label">Bucket</span>          <span class="dl-value"><?= htmlspecialchars($bucket) ?></span></li>
-            <li><span class="dl-label">Region</span>          <span class="dl-value"><?= htmlspecialchars($currentRegion) ?></span></li>
+            <li><span class="dl-label">Region</span>          <span class="dl-value"><?= htmlspecialchars($bucketRegion) ?></span></li>
             <li><span class="dl-label">Size</span>            <span class="dl-value"><?= S3Service::formatSize($objectDetails['ContentLength']) ?> (<?= number_format($objectDetails['ContentLength']) ?> bytes)</span></li>
             <li><span class="dl-label">Content Type</span>    <span class="dl-value"><?= htmlspecialchars($objectDetails['ContentType']) ?></span></li>
             <li><span class="dl-label">Last Modified</span>   <span class="dl-value"><?= htmlspecialchars($objectDetails['LastModified']) ?></span></li>

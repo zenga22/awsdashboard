@@ -75,6 +75,11 @@ if (!in_array($currentRegion, $regions, true)) {
     $currentRegion = $regions[0] ?? 'us-east-1';
 }
 
+// S3 bucket pages use the bucket's own region, which need not be one of the
+// profile's configured regions (e.g. buckets listed under "All Regions").
+// Keep the raw requested value for S3Service::resolveBucketRegion().
+$requestedRegion = $_GET['region'] ?? $_POST['region'] ?? null;
+
 // ---------------------------------------------------------------------------
 // Services
 // ---------------------------------------------------------------------------
@@ -123,7 +128,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         case 'delete_object':
             $bucket = $_POST['bucket'] ?? '';
             $key    = $_POST['key'] ?? '';
-            $result = $s3->deleteObject($currentProfile, $currentRegion, $bucket, $key);
+            $bucketRegion = $currentRegion;
+            try {
+                $bucketRegion = $s3->resolveBucketRegion($currentProfile, $bucket, $requestedRegion);
+                $result = $s3->deleteObject($currentProfile, $bucketRegion, $bucket, $key);
+            } catch (AwsException $e) {
+                $result = ['success' => false, 'message' => $e->getUserMessage()];
+            } catch (\InvalidArgumentException $e) {
+                $result = ['success' => false, 'message' => $e->getMessage()];
+            }
             if ($result['success']) {
                 $_SESSION['flash_success'] = $result['message'];
             } else {
@@ -134,7 +147,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $parentPrefix = ($parentPrefix === '.' || $parentPrefix === '') ? '' : $parentPrefix . '/';
             header('Location: ' . BASE_PATH . '?page=s3-objects' .
                    '&profile=' . urlencode($currentProfile) .
-                   '&region=' . urlencode($currentRegion) .
+                   '&region=' . urlencode($bucketRegion) .
                    '&bucket=' . urlencode($bucket) .
                    '&prefix=' . urlencode($parentPrefix));
             exit;
@@ -287,11 +300,12 @@ switch ($page) {
             ['label' => $bucket,   'url' => null],
         ];
 
-        $objectData    = $s3->listObjects($currentProfile, $currentRegion, $bucket, $prefix, $token);
-        $bucketSummary = $s3->getBucketSizeSummary($currentProfile, $currentRegion, $bucket);
+        $bucketRegion  = $s3->resolveBucketRegion($currentProfile, $bucket, $requestedRegion);
+        $objectData    = $s3->listObjects($currentProfile, $bucketRegion, $bucket, $prefix, $token);
+        $bucketSummary = $s3->getBucketSizeSummary($currentProfile, $bucketRegion, $bucket);
 
         $content = function () use (
-            $bucket, $prefix, $objectData, $bucketSummary, $currentProfile, $currentRegion
+            $bucket, $prefix, $objectData, $bucketSummary, $currentProfile, $bucketRegion
         ) {
             require __DIR__ . '/../templates/s3/objects.php';
         };
@@ -304,19 +318,21 @@ switch ($page) {
         $bucket = $_GET['bucket'] ?? '';
         $key    = $_GET['key'] ?? '';
 
+        $bucketRegion = $s3->resolveBucketRegion($currentProfile, $bucket, $requestedRegion);
+
         $pageTitle = 'Object: ' . basename($key);
         $activeNav = 's3-buckets';
         $breadcrumbs = [
             ['label' => 'S3',      'url' => BASE_PATH . '?page=s3-buckets&profile=' . urlencode($currentProfile) . '&region=' . urlencode($currentRegion)],
-            ['label' => $bucket,   'url' => BASE_PATH . '?page=s3-objects&profile=' . urlencode($currentProfile) . '&region=' . urlencode($currentRegion) . '&bucket=' . urlencode($bucket)],
+            ['label' => $bucket,   'url' => BASE_PATH . '?page=s3-objects&profile=' . urlencode($currentProfile) . '&region=' . urlencode($bucketRegion) . '&bucket=' . urlencode($bucket)],
             ['label' => basename($key), 'url' => null],
         ];
 
-        $objectDetails = $s3->getObjectDetails($currentProfile, $currentRegion, $bucket, $key);
-        $downloadUrl   = $s3->getDownloadUrl($currentProfile, $currentRegion, $bucket, $key);
+        $objectDetails = $s3->getObjectDetails($currentProfile, $bucketRegion, $bucket, $key);
+        $downloadUrl   = $s3->getDownloadUrl($currentProfile, $bucketRegion, $bucket, $key);
 
         $content = function () use (
-            $bucket, $key, $objectDetails, $downloadUrl, $currentProfile, $currentRegion, $csrfToken
+            $bucket, $key, $objectDetails, $downloadUrl, $currentProfile, $bucketRegion, $csrfToken
         ) {
             require __DIR__ . '/../templates/s3/detail.php';
         };
